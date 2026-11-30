@@ -545,7 +545,7 @@
 
     <div class="scroll">
       <div class="subject-row copy-host">
-        <h1 class="subject">{shownSubject}</h1>
+        <h1 class="subject"><bdi>{shownSubject}</bdi></h1>
         <CopyAffordance value={shownSubject} label={t("reading.copy_subject")} />
       </div>
 
@@ -643,7 +643,7 @@
       <div class="who">
         <div class="from copy-host">
           <span class="from-text">
-            {message.from.name ?? message.from.addr}
+            <bdi>{message.from.name ?? message.from.addr}</bdi>
             <span class="addr">&lt;{message.from.addr}&gt;</span>
           </span>
           <CopyAffordance value={message.from.addr} label={t("reading.copy_address")} />
@@ -802,7 +802,7 @@
     {:else}
       {#each all as a, i (i)}
         {#if i > 0}<span class="rcpt-sep">, </span>{/if}<span class="rcpt copy-host"
-          ><span class="rcpt-name">{a.name || a.addr}</span><CopyAffordance
+          ><bdi class="rcpt-name">{a.name || a.addr}</bdi><CopyAffordance
             value={a.addr}
             label={t("reading.copy_address")}
           /></span>
@@ -831,11 +831,11 @@
     <div class="chat-bubble">
       <div class="chat-head">
         <span class="chat-name">
-          {isOutgoing(m) ? t("reading.you") : (m.from.name ?? m.from.addr)}
+          <bdi>{isOutgoing(m) ? t("reading.you") : (m.from.name ?? m.from.addr)}</bdi>
         </span>
         <span class="chat-date">{formatFull(m.date)}</span>
       </div>
-      <div class="chat-snippet">{m.snippet}</div>
+      <div class="chat-snippet"><bdi>{m.snippet}</bdi></div>
     </div>
   </button>
 {/snippet}

@@ -175,6 +175,16 @@
   table { max-width: 100%; }
   blockquote { margin: 8px 0 8px 2px; padding-left: 12px; border-left: 2px solid ${colors.quoteBorder}; color: ${colors.quoteText}; }
   pre.skim-plain { white-space: pre-wrap; font: inherit; margin: 0; }
+  /* Right-to-left text (Persian, Arabic, Hebrew). Where the mail doesn't say
+     which way it runs, each paragraph takes its direction — and its
+     alignment — from its own first letter, so a Persian line reads and sits
+     right-to-left beside an English one. In plain text every line is a
+     paragraph. A dir or direction the sender did set is left alone, for the
+     whole subtree it covers. */
+  pre.skim-plain,
+  :where(p, div, li, dd, dt, td, th, caption, blockquote, h1, h2, h3, h4, h5, h6):not([dir], [dir] *, [style*="direction"], [style*="direction"] *) {
+    unicode-bidi: plaintext;
+  }
 </style></head><body>${body}</body></html>`;
   }
 

@@ -215,6 +215,56 @@ impl FetchQueue {
     fn click_waiting(&self) -> bool {
         self.backlog.iter().any(is_urgent)
     }
+
+    /// Whether the worker has been told to shut down.
+    fn stop_waiting(&self) -> bool {
+        self.backlog
+            .iter()
+            .any(|cmd| matches!(cmd, SyncCommand::Stop))
+    }
+
+    /// Resolve once a click (or Stop) is waiting; never, if the channel closes
+    /// without one. Cancel-safe: whatever arrives meanwhile stays in the
+    /// backlog, in order.
+    async fn until_click(&mut self) {
+        loop {
+            self.drain();
+            if self.click_waiting() {
+                return;
+            }
+            if self.closed {
+                return std::future::pending().await;
+            }
+            self.recv_one().await;
+        }
+    }
+}
+
+/// The first of two attempts to succeed, and whether it was the second. Gives
+/// up only when both have failed, with the error of whichever failed last.
+async fn first_success<T, E>(
+    a: impl std::future::Future<Output = std::result::Result<T, E>>,
+    b: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> std::result::Result<(T, bool), E> {
+    tokio::pin!(a);
+    tokio::pin!(b);
+    tokio::select! {
+        r = &mut a => match r {
+            Ok(v) => Ok((v, false)),
+            Err(_) => b.await.map(|v| (v, true)),
+        },
+        r = &mut b => match r {
+            Ok(v) => Ok((v, true)),
+            Err(_) => a.await.map(|v| (v, false)),
+        },
+    }
+}
+
+/// A login reduced to its session, for racing.
+async fn detach_cred_ms(
+    login: impl std::future::Future<Output = (Result<imap_client::Session>, u128)>,
+) -> Result<imap_client::Session> {
+    login.await.0
 }
 
 fn is_urgent(cmd: &SyncCommand) -> bool {
@@ -417,7 +467,9 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
                         // The same leash a click gets: a warm-up performs
                         // exactly the work that click would have, so it may
                         // never hold this serial worker longer than one.
-                        match tokio::time::timeout(BODY_FETCH_TIMEOUT, fetcher.warm()).await {
+                        match tokio::time::timeout(BODY_FETCH_TIMEOUT, fetcher.warm(&mut queue))
+                            .await
+                        {
                             Ok(Ok(())) => {}
                             Ok(Err(e)) => crate::append_log(
                                 "skim-slow.log",
@@ -656,7 +708,7 @@ impl Engine {
     ///
     /// Free when everything is already warm — no network at all — which is what
     /// lets it hang off a signal as frequent as the window regaining focus.
-    async fn warm(&mut self) -> Result<()> {
+    async fn warm(&mut self, queue: &mut FetchQueue) -> Result<()> {
         self.probe_if_idle().await;
         let (_, imap_name) = self.inbox_folder().await?;
         if self.session.is_some() && self.selected.as_deref() == Some(imap_name.as_str()) {
@@ -666,7 +718,13 @@ impl Engine {
             return Ok(());
         }
         // Logging in — and refreshing the OAuth token — happens here, in the
-        // background, instead of under the click.
+        // background, instead of under the click. A click that shows up during
+        // it gets a login of its own racing this one.
+        self.background_login(queue).await?;
+        if queue.click_waiting() {
+            // The click selects its own folder; leave the connection to it.
+            return Ok(());
+        }
         self.ensure_selected(&imap_name).await?;
         // Both the login and the SELECT are round-trips, so the connection is
         // demonstrably alive as of now.
@@ -687,6 +745,22 @@ impl Engine {
         let started = std::time::Instant::now();
         let mut done = 0usize;
         let mut total = FetchPhases::default();
+        // Logged in here rather than inside the first fetch, so a click that
+        // arrives meanwhile races a login of its own instead of queueing
+        // behind one the server may never answer.
+        if let Err(e) = self.background_login(queue).await {
+            self.reset_session();
+            crate::append_log(
+                "skim-slow.log",
+                &format!(
+                    "prefetch failed after {}ms: {} ({e}), probed={probed}, reused={reused}, login",
+                    started.elapsed().as_millis(),
+                    e.code()
+                ),
+            );
+            return;
+        }
+        total.login_ms = started.elapsed().as_millis();
         for pk in &targets {
             // A waiting click outranks the rest of the batch, and the batch
             // budget is spent: neither is why the user is here.
@@ -852,29 +926,113 @@ impl Engine {
 
     async fn session(&mut self) -> Result<&mut imap_client::Session> {
         if self.session.is_none() {
-            // Hold the shared token cache only across the (possibly refreshing)
-            // credential resolve, so the two connections can't refresh at once.
-            let creds = {
-                let started = std::time::Instant::now();
-                let cache = self.oauth_token.clone();
-                let mut cache = cache.lock().await;
-                let creds = resolve_credentials(&self.account, &mut cache).await;
-                // Recorded even on the error path: a slow *failing* refresh is
-                // exactly the case worth seeing in the log.
-                self.last_cred_ms = started.elapsed().as_millis();
-                creds?
-            };
-            let session = imap_client::login(
-                &self.account.imap_host,
-                self.account.imap_port,
-                self.account.login_user(),
-                &creds,
-            )
-            .await?;
-            self.session = Some(session);
+            let (session, cred_ms) = self.open_session().await;
+            // Recorded even on the error path: a slow *failing* refresh is
+            // exactly the case worth seeing in the log.
+            self.last_cred_ms = cred_ms;
+            self.session = Some(session?);
             self.selected = None;
         }
         Ok(self.session.as_mut().expect("just set"))
+    }
+
+    /// One login, detached from the engine so two can run side by side (see
+    /// [`Engine::background_login`]). Also returns how long resolving the
+    /// credentials took.
+    fn open_session(
+        &self,
+    ) -> impl std::future::Future<Output = (Result<imap_client::Session>, u128)> + Send + 'static
+    {
+        let account = self.account.clone();
+        let cache = self.oauth_token.clone();
+        async move {
+            // Hold the shared token cache only across the (possibly refreshing)
+            // credential resolve, so the connections can't refresh at once.
+            let started = std::time::Instant::now();
+            let creds = {
+                let mut cache = cache.lock().await;
+                resolve_credentials(&account, &mut cache).await
+            };
+            let cred_ms = started.elapsed().as_millis();
+            let session = match creds {
+                Ok(creds) => {
+                    imap_client::login(
+                        &account.imap_host,
+                        account.imap_port,
+                        account.login_user(),
+                        &creds,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            (session, cred_ms)
+        }
+    }
+
+    /// Log the fetch connection in for background work, without letting a
+    /// click wait on it.
+    ///
+    /// Gmail now and then leaves one sign-in unanswered while it serves the
+    /// next at once, so the background login can sit until `LOGIN_TIMEOUT`
+    /// with a click queued behind it. There is no telling a slow login from a
+    /// dead one (healthy ones take 1–9 s), so we don't try: the moment a click
+    /// arrives, a second login starts beside the first and whichever answers
+    /// first becomes the session. The loser is dropped, socket and all.
+    ///
+    /// The whole thing, hedge included, stays on the `BODY_FETCH_TIMEOUT`
+    /// leash the login had when it ran inside `fetch_body`. Each stage of a
+    /// login has a limit of its own, but those add up past a click's budget —
+    /// and a second attempt as slow as the first doesn't bring them back.
+    async fn background_login(&mut self, queue: &mut FetchQueue) -> Result<()> {
+        if self.session.is_some() {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let first = detach_cred_ms(self.open_session());
+        let second = self.open_session();
+        let raced = async {
+            tokio::pin!(first);
+            tokio::select! {
+                r = &mut first => r.map(|s| Some((s, false))),
+                _ = queue.until_click() => {
+                    if queue.stop_waiting() {
+                        // Shutting down: nobody needs this session. The
+                        // caller sees the Stop waiting and does no more work.
+                        return Ok(None);
+                    }
+                    let waited = started.elapsed().as_millis();
+                    let hedge_started = std::time::Instant::now();
+                    let result = first_success(first, detach_cred_ms(second)).await;
+                    // Worth a line either way: how often this fires, and which
+                    // login won, is what says whether the hedge earns its keep.
+                    crate::append_log(
+                        "skim-slow.log",
+                        &format!(
+                            "login hedged for a click: background login pending {waited}ms, \
+                             settled {}ms later, winner={}",
+                            hedge_started.elapsed().as_millis(),
+                            match &result {
+                                Ok((_, true)) => "second".to_string(),
+                                Ok((_, false)) => "first".to_string(),
+                                Err(e) => format!("none ({} ({e}))", e.code()),
+                            }
+                        ),
+                    );
+                    result.map(Some)
+                }
+            }
+        };
+        let won = tokio::time::timeout(BODY_FETCH_TIMEOUT, raced)
+            .await
+            .map_err(|_| SkimError::other("network", "timed out signing in"))??;
+        let Some((session, _)) = won else {
+            return Ok(());
+        };
+        self.session = Some(session);
+        self.selected = None;
+        self.last_ok = std::time::Instant::now();
+        Ok(())
     }
 
     async fn ensure_selected(&mut self, imap_name: &str) -> Result<()> {
@@ -3689,6 +3847,101 @@ mod fetch_queue_tests {
         assert!(queue_of(vec![click(5), SyncCommand::WarmFetch]).click_waiting());
         assert!(queue_of(vec![SyncCommand::Stop]).click_waiting());
         assert!(!queue_of(vec![prefetch(&[1]), SyncCommand::WarmFetch]).click_waiting());
+    }
+
+    #[test]
+    fn stop_is_told_apart_from_a_click() {
+        assert!(queue_of(vec![click(5), SyncCommand::Stop]).stop_waiting());
+        assert!(!queue_of(vec![click(5)]).stop_waiting());
+    }
+
+    /// The background login's cue to race a second one: it must fire on a
+    /// click that arrives later, and keep everything else queued in order.
+    #[tokio::test]
+    async fn until_click_wakes_on_a_click_and_keeps_the_rest() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut queue = FetchQueue::new(rx);
+        tx.send(prefetch(&[1])).unwrap();
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tx.send(SyncCommand::WarmFetch).unwrap();
+            tx.send(click(9)).unwrap();
+            tx
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), queue.until_click())
+            .await
+            .expect("a click must wake it");
+        let _tx = sender.await.unwrap();
+        assert!(matches!(
+            queue.take_next(),
+            Some(SyncCommand::FetchBody { message_pk: 9, .. })
+        ));
+        assert!(matches!(
+            queue.take_next(),
+            Some(SyncCommand::PrefetchBodies { .. })
+        ));
+        assert!(matches!(queue.take_next(), Some(SyncCommand::WarmFetch)));
+    }
+
+    #[tokio::test]
+    async fn until_click_ignores_background_work() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut queue = FetchQueue::new(rx);
+        tx.send(prefetch(&[1])).unwrap();
+        tx.send(SyncCommand::Keepalive).unwrap();
+        let woke =
+            tokio::time::timeout(std::time::Duration::from_millis(100), queue.until_click()).await;
+        assert!(woke.is_err(), "woke without a click");
+        drop(tx);
+        // A closed channel with no click must not wake it either: the login it
+        // guards should simply run to its own end.
+        let woke =
+            tokio::time::timeout(std::time::Duration::from_millis(100), queue.until_click()).await;
+        assert!(woke.is_err(), "woke on a closed channel");
+    }
+}
+
+#[cfg(test)]
+mod first_success_tests {
+    use super::first_success;
+    use std::time::Duration;
+
+    async fn after<T>(ms: u64, v: T) -> T {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        v
+    }
+
+    /// The incident: the first login never answers, the second does at once.
+    #[tokio::test]
+    async fn a_hung_first_attempt_loses_to_a_quick_second() {
+        let hung = std::future::pending::<Result<&str, &str>>();
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            first_success(hung, after(10, Ok("second"))),
+        )
+        .await
+        .expect("must not wait for the hung attempt");
+        assert_eq!(r, Ok(("second", true)));
+    }
+
+    #[tokio::test]
+    async fn a_healthy_first_attempt_still_wins() {
+        let r = first_success(after(10, Ok::<_, &str>("first")), after(200, Ok("second"))).await;
+        assert_eq!(r, Ok(("first", false)));
+    }
+
+    #[tokio::test]
+    async fn a_failure_waits_for_the_other_attempt() {
+        let r = first_success(after(10, Err("refused")), after(50, Ok("second"))).await;
+        assert_eq!(r, Ok(("second", true)));
+        let r = first_success(after(50, Ok("first")), after(10, Err::<&str, _>("refused"))).await;
+        assert_eq!(r, Ok(("first", false)));
+    }
+
+    #[tokio::test]
+    async fn both_failing_reports_the_last_error() {
+        let r = first_success(after(10, Err::<(), _>("early")), after(50, Err("late"))).await;
+        assert_eq!(r, Err("late"));
     }
 }
 

@@ -52,7 +52,23 @@ const STYLE_ALLOWED: &[&str] = &[
     "white-space",
     "word-break",
     "overflow-wrap",
+    // Right-to-left mail (Persian, Arabic, Hebrew). Outlook marks its RTL
+    // paragraphs with these rather than a `dir` attribute; values are checked
+    // in `bidi_value_ok`.
+    "direction",
+    "unicode-bidi",
 ];
+
+/// Only the values that set a direction. `bidi-override` and
+/// `isolate-override` reorder the characters on screen against their logical
+/// order — text that reads as one domain while spelling another.
+fn bidi_value_ok(prop: &str, val: &str) -> bool {
+    match prop {
+        "direction" => matches!(val, "ltr" | "rtl"),
+        "unicode-bidi" => matches!(val, "normal" | "embed" | "isolate" | "plaintext"),
+        _ => true,
+    }
+}
 
 fn filter_style(value: &str) -> Option<String> {
     let mut kept = Vec::new();
@@ -78,6 +94,9 @@ fn filter_style(value: &str) -> Option<String> {
             continue;
         }
         let val_lower = val.to_lowercase();
+        if !bidi_value_ok(&prop, &val_lower) {
+            continue;
+        }
         // No external fetches or layout escapes through CSS.
         if val_lower.contains("url(")
             || val_lower.contains("expression(")
@@ -343,6 +362,29 @@ mod tests {
         );
         assert_eq!(
             filter_style("color: red !important"),
+            Some("color:red".to_string())
+        );
+    }
+
+    /// Outlook's RTL paragraphs carry their direction only in the style.
+    #[test]
+    fn keeps_right_to_left_direction() {
+        assert_eq!(
+            filter_style("text-align:right;direction:rtl;unicode-bidi:embed"),
+            Some("text-align:right;direction:rtl;unicode-bidi:embed".to_string())
+        );
+        let s = sanitize_email_html("<p dir=\"rtl\">سلام</p>", 1, false);
+        assert!(s.html.contains("dir=\"rtl\""));
+    }
+
+    #[test]
+    fn drops_bidi_overrides() {
+        // An override shows the characters in an order other than the one
+        // they are in — the classic way to dress one link up as another.
+        assert_eq!(filter_style("unicode-bidi: bidi-override"), None);
+        assert_eq!(filter_style("unicode-bidi: isolate-override"), None);
+        assert_eq!(
+            filter_style("direction: inherit; color: red"),
             Some("color:red".to_string())
         );
     }

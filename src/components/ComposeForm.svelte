@@ -648,6 +648,7 @@
             scheduleSave();
           }}
           class="subject"
+          dir="auto"
         />
       </label>
     </div>
@@ -773,6 +774,9 @@
   .body {
     flex: 1;
     resize: none;
+    /* Each line runs (and aligns) the way its own first letter does, so a
+       Persian reply above an English quote reads right in both. */
+    unicode-bidi: plaintext;
     padding: 16px 20px;
     font-size: 14px;
     line-height: 1.6;
