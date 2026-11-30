@@ -1,5 +1,5 @@
 {
-  "version": "1.0.35",
+  "version": "1.0.36",
   "description": "A fast, minimalist, AI-native email client for Windows",
   "homepage": "https://skim-tech.com",
   "license": "MIT",
@@ -9,8 +9,8 @@
   ],
   "architecture": {
     "64bit": {
-      "url": "https://github.com/nikserg/skim/releases/download/v1.0.35/Skim_1.0.35_x64-setup.exe#/dl.7z",
-      "hash": "8da6270333eda5c1d9b42d825f6e2fe7bd53e531d7b262a633877547d93f17c8"
+      "url": "https://github.com/nikserg/skim/releases/download/v1.0.36/Skim_1.0.36_x64-setup.exe#/dl.7z",
+      "hash": "cff03d9548a788dfe0e037689531c0353002c0136de30a9263726c74a9d331b8"
     }
   },
   "post_install": [
