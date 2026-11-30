@@ -979,43 +979,56 @@ impl Engine {
     /// dead one (healthy ones take 1–9 s), so we don't try: the moment a click
     /// arrives, a second login starts beside the first and whichever answers
     /// first becomes the session. The loser is dropped, socket and all.
+    ///
+    /// The whole thing, hedge included, stays on the `BODY_FETCH_TIMEOUT`
+    /// leash the login had when it ran inside `fetch_body`. Each stage of a
+    /// login has a limit of its own, but those add up past a click's budget —
+    /// and a second attempt as slow as the first doesn't bring them back.
     async fn background_login(&mut self, queue: &mut FetchQueue) -> Result<()> {
         if self.session.is_some() {
             return Ok(());
         }
         let started = std::time::Instant::now();
         let first = detach_cred_ms(self.open_session());
-        tokio::pin!(first);
-        let won = tokio::select! {
-            r = &mut first => r.map(|s| (s, false)),
-            _ = queue.until_click() => {
-                if queue.stop_waiting() {
-                    // Shutting down: nobody needs this session. The caller
-                    // sees the Stop waiting and does no more work.
-                    return Ok(());
+        let second = self.open_session();
+        let raced = async {
+            tokio::pin!(first);
+            tokio::select! {
+                r = &mut first => r.map(|s| Some((s, false))),
+                _ = queue.until_click() => {
+                    if queue.stop_waiting() {
+                        // Shutting down: nobody needs this session. The
+                        // caller sees the Stop waiting and does no more work.
+                        return Ok(None);
+                    }
+                    let waited = started.elapsed().as_millis();
+                    let hedge_started = std::time::Instant::now();
+                    let result = first_success(first, detach_cred_ms(second)).await;
+                    // Worth a line either way: how often this fires, and which
+                    // login won, is what says whether the hedge earns its keep.
+                    crate::append_log(
+                        "skim-slow.log",
+                        &format!(
+                            "login hedged for a click: background login pending {waited}ms, \
+                             settled {}ms later, winner={}",
+                            hedge_started.elapsed().as_millis(),
+                            match &result {
+                                Ok((_, true)) => "second".to_string(),
+                                Ok((_, false)) => "first".to_string(),
+                                Err(e) => format!("none ({} ({e}))", e.code()),
+                            }
+                        ),
+                    );
+                    result.map(Some)
                 }
-                let waited = started.elapsed().as_millis();
-                let hedge_started = std::time::Instant::now();
-                let result = first_success(first, detach_cred_ms(self.open_session())).await;
-                // Worth a line either way: how often this fires, and which
-                // login won, is what says whether the hedge earns its keep.
-                crate::append_log(
-                    "skim-slow.log",
-                    &format!(
-                        "login hedged for a click: background login pending {waited}ms, \
-                         settled {}ms later, winner={}",
-                        hedge_started.elapsed().as_millis(),
-                        match &result {
-                            Ok((_, true)) => "second".to_string(),
-                            Ok((_, false)) => "first".to_string(),
-                            Err(e) => format!("none ({} ({e}))", e.code()),
-                        }
-                    ),
-                );
-                result
             }
         };
-        let (session, _) = won?;
+        let won = tokio::time::timeout(BODY_FETCH_TIMEOUT, raced)
+            .await
+            .map_err(|_| SkimError::other("network", "timed out signing in"))??;
+        let Some((session, _)) = won else {
+            return Ok(());
+        };
         self.session = Some(session);
         self.selected = None;
         self.last_ok = std::time::Instant::now();
