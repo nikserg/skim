@@ -74,6 +74,9 @@ lopdf = { version = "0.44", default-features = false }
 # tables compiled in, no model files. Pinned to ~0.16 on purpose: it shares
 # rusqlite's hashbrown 0.14, where 0.18 would compile a second copy (0.15).
 whatlang = "~0.16"
+# Diacritic folding for search highlights, matching FTS5's remove_diacritics.
+# Already linked through lopdf → stringprep, so this adds no code to the build.
+unicode-normalization = "0.1"
 
 [profile.release]
 opt-level = "s"

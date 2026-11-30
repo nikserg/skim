@@ -393,6 +393,7 @@ pub fn run() {
             commands::ai::ai_recap,
             commands::ai::open_ai_window,
             commands::search::search_messages,
+            commands::search::prefetch_search_bodies,
             commands::search::thread_message_ids,
             commands::search::thread_message_ids_bulk,
             commands::settings::get_settings,

@@ -115,6 +115,9 @@ export const api = {
   // search
   searchMessages: (query: string, limit = 20, accountId?: string) =>
     invoke<SearchHit[]>("search_messages", { query, limit, accountId: accountId ?? null }),
+  /** Fetch a few results' bodies so their rows get an opening line; resolves when done. */
+  prefetchSearchBodies: (messageIds: number[]) =>
+    invoke<void>("prefetch_search_bodies", { messageIds }),
   threadMessageIds: (threadId: number) =>
     invoke<number[]>("thread_message_ids", { threadId }),
   /** Same, for many threads at once — one round trip for a bulk selection. */

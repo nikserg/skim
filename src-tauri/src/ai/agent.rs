@@ -12,6 +12,7 @@ use crate::ai::{
     ToolCall,
 };
 use crate::commands::search::{build_fts_query, build_fts_query_any};
+use crate::db::queries::addresses_from_json;
 use crate::db::{bodies, Db};
 use crate::error::{Result, SkimError};
 use crate::mail::sync::SyncHandle;
@@ -304,9 +305,14 @@ const SEARCH_DESC: &str = "Search the user's mailbox. Combine any of: keyword (m
     unread-only, starred-only, and a date range. Leave `query` empty to list the most recent \
     emails by date (use this for \"last month\" / summary questions, together with `after`). \
     Trash and junk are excluded unless you pass folder=\"trash\" or folder=\"junk\". Returns \
-    compact rows, each tagged [N]; rows with attachments are marked \u{1F4CE}, unread rows are \
-    marked \u{25CF}, starred rows \u{2605}, and a total match count is reported when more \
-    matched than shown.";
+    one row per conversation (its newest matching email), newest first, each tagged [N] — \
+    read the whole conversation with read_email(thread=true); to go further back, repeat the \
+    search with `before` set to the oldest date shown. Mail the user sent shows \"to \
+    <recipient>\". Rows with attachments are marked \u{1F4CE}, unread rows \u{25CF}, starred \
+    rows \u{2605}, and a total count is reported when more matched than shown. Keywords always \
+    search sender, recipients and subject, but email text only where the body has been \
+    downloaded (recent and opened mail), so a miss on a word from the body is not proof it \
+    isn't there — try the sender or subject instead.";
 const READ_DESC: &str = "Read the full body of a search result, identified by its [N] ref number. \
     Also returns the readable text of its attachments (PDFs, documents, spreadsheets) when available. \
     Pass thread=true to read the email's whole conversation; each message gets its own [N].";
@@ -325,7 +331,7 @@ fn search_schema() -> Value {
             "subject": { "type": "string", "description": "subject substring" },
             "after":   { "type": "string", "description": "only emails on/after this date, YYYY-MM-DD" },
             "before":  { "type": "string", "description": "only emails on/before this date, YYYY-MM-DD" },
-            "folder":  { "type": "string", "description": "restrict to a folder role: inbox, sent, archive, trash, junk, drafts, starred" },
+            "folder":  { "type": "string", "description": "restrict to a folder: a role (inbox, sent, archive, trash, junk, drafts, starred) or the exact name of one of the user's own folders/labels" },
             "has_attachment": { "type": "boolean", "description": "only emails with attachments" },
             "unread":  { "type": "boolean", "description": "only unread emails" },
             "starred": { "type": "boolean", "description": "only starred emails" },
@@ -785,6 +791,28 @@ struct RowData {
     has_attachments: bool,
     is_read: bool,
     is_starred: bool,
+    /// Folder role — mail the user sent is shown by whom it went to.
+    role: Option<String>,
+    to_addrs: Option<String>,
+}
+
+/// Who a result row is about: the sender, or — for mail the user sent or is
+/// drafting — "to <first recipient>", since "from: me" tells the model nothing.
+fn row_party(row: &RowData) -> String {
+    if matches!(row.role.as_deref(), Some("sent" | "drafts")) {
+        let to = addresses_from_json(row.to_addrs.as_deref());
+        if let Some(first) = to.first() {
+            let more = match to.len() {
+                1 => String::new(),
+                n => format!(" +{}", n - 1),
+            };
+            return format!(
+                "to {}{more}",
+                display_from(&first.name, &Some(first.addr.clone()))
+            );
+        }
+    }
+    display_from(&row.from_name, &row.from_addr)
 }
 
 /// Header line(s) above the result rows: the OR-fallback notice and/or the
@@ -800,7 +828,10 @@ fn search_header(shown: usize, total: i64, capped: bool, broad: bool) -> String 
         } else {
             total.to_string()
         };
-        lines.push(format!("Showing {shown} of {total} matches."));
+        lines.push(format!(
+            "Showing the newest {shown} of {total} matching conversations \
+             (pass `before` to see older ones)."
+        ));
     }
     lines.join("\n")
 }
@@ -861,8 +892,16 @@ async fn search_emails(
         params.push(SqlValue::Text(format!("%{s}%")));
     }
     if let Some(fr) = &folder {
-        clauses.push("m.folder_id IN (SELECT id FROM folders WHERE role = ?)");
-        params.push(SqlValue::Text(fr.clone()));
+        // A role ("sent"), or one of the user's own folders/labels by name —
+        // "the Clients folder" has no role to ask for.
+        // Plain `?`s, one value each: the clauses are numbered by position.
+        clauses.push(
+            "m.folder_id IN (SELECT id FROM folders WHERE role = ? \
+             OR (role IS NULL AND (display_name = ? COLLATE NOCASE OR imap_name = ? COLLATE NOCASE)))",
+        );
+        for _ in 0..3 {
+            params.push(SqlValue::Text(fr.clone()));
+        }
     } else {
         // Deleted and junk mail is out unless the model asks for it explicitly.
         clauses.push("m.folder_id NOT IN (SELECT id FROM folders WHERE role IN ('trash','junk'))");
@@ -896,63 +935,74 @@ async fn search_emails(
         }
     }
 
+    // One row per conversation (its newest matching email), newest first.
+    // Ranking by bm25 instead put the emails densest in the keyword on top:
+    // one long thread filled most of the page and the latest mail fell off it,
+    // so "what did X send lately" got stale answers. The model reads the rest
+    // of a conversation with read_email(thread=true).
+    //
+    // Deduped while walking the date index rather than with a window function:
+    // the window ranked every candidate first, which for a keyword-less "latest
+    // mail" listing is the whole mailbox (~0.5 s on a real one); the walk stops
+    // after `limit` conversations.
     const COLS: &str = "m.id, m.thread_id, m.folder_id, COALESCE(m.subject,''), \
         m.from_name, m.from_addr, m.date, COALESCE(m.snippet,''), m.has_attachments, \
-        m.is_read, m.is_starred";
+        m.is_read, m.is_starred, (SELECT role FROM folders WHERE id = m.folder_id), m.to_addrs";
 
     for (fts, broad) in attempts {
         let count_limit = SEARCH_COUNT_CAP + 1;
-        let (rows_sql, count_sql, base): (String, String, Vec<SqlValue>) = match fts {
+        let (matching, base): (&str, Vec<SqlValue>) = match fts {
             Some(fts) => {
-                let rows_sql = format!(
-                    "SELECT {COLS} FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid \
-                     WHERE messages_fts MATCH ?{filter_sql} ORDER BY bm25(messages_fts) LIMIT ?"
-                );
-                let count_sql = format!(
-                    "SELECT COUNT(*) FROM (SELECT m.id FROM messages_fts \
-                     JOIN messages m ON m.id = messages_fts.rowid \
-                     WHERE messages_fts MATCH ?{filter_sql} LIMIT {count_limit})"
-                );
                 let mut base = vec![SqlValue::Text(fts)];
                 base.extend(params.iter().cloned());
-                (rows_sql, count_sql, base)
+                (
+                    "m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)",
+                    base,
+                )
             }
-            None => {
-                let rows_sql = format!(
-                    "SELECT {COLS} FROM messages m WHERE 1=1{filter_sql} \
-                     ORDER BY m.date DESC LIMIT ?"
-                );
-                let count_sql = format!(
-                    "SELECT COUNT(*) FROM (SELECT m.id FROM messages m \
-                     WHERE 1=1{filter_sql} LIMIT {count_limit})"
-                );
-                (rows_sql, count_sql, params.clone())
-            }
+            None => ("1=1", params.clone()),
         };
+        let rows_sql = format!(
+            "SELECT {COLS} FROM messages m WHERE {matching}{filter_sql} \
+             ORDER BY m.date DESC, m.id DESC"
+        );
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT COALESCE(m.thread_id, -m.id) FROM messages m \
+             WHERE {matching}{filter_sql} LIMIT {count_limit})"
+        );
 
         let (rows, total): (Vec<RowData>, i64) = deps
             .db
             .call(move |conn| {
                 let mut stmt = conn.prepare(&rows_sql)?;
-                let mut with_limit = base.clone();
-                with_limit.push(SqlValue::Integer(limit));
-                let rows = stmt
-                    .query_map(rusqlite::params_from_iter(with_limit.iter()), |r| {
-                        Ok(RowData {
-                            id: r.get(0)?,
-                            thread_id: r.get(1)?,
-                            folder_id: r.get(2)?,
-                            subject: r.get(3)?,
-                            from_name: r.get(4)?,
-                            from_addr: r.get(5)?,
-                            date: r.get(6)?,
-                            snippet: r.get(7)?,
-                            has_attachments: r.get(8)?,
-                            is_read: r.get(9)?,
-                            is_starred: r.get(10)?,
-                        })
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut seen = HashSet::new();
+                let mut rows = Vec::new();
+                for row in stmt.query_map(rusqlite::params_from_iter(base.iter()), |r| {
+                    Ok(RowData {
+                        id: r.get(0)?,
+                        thread_id: r.get(1)?,
+                        folder_id: r.get(2)?,
+                        subject: r.get(3)?,
+                        from_name: r.get(4)?,
+                        from_addr: r.get(5)?,
+                        date: r.get(6)?,
+                        snippet: r.get(7)?,
+                        has_attachments: r.get(8)?,
+                        is_read: r.get(9)?,
+                        is_starred: r.get(10)?,
+                        role: r.get(11)?,
+                        to_addrs: r.get(12)?,
+                    })
+                })? {
+                    let row = row?;
+                    // Newest first, so the first email seen of a thread is its newest.
+                    if seen.insert(row.thread_id.unwrap_or(-row.id)) {
+                        rows.push(row);
+                        if rows.len() as i64 == limit {
+                            break;
+                        }
+                    }
+                }
                 // Count only when the page might be truncated.
                 let total = if rows.len() as i64 == limit {
                     conn.query_row(&count_sql, rusqlite::params_from_iter(base.iter()), |r| {
@@ -976,7 +1026,10 @@ async fn search_emails(
         }
         let count = rows.len() as u32;
         for row in &rows {
+            // The citation chip keeps the real sender; only the model's row
+            // names the recipient of sent mail.
             let from = display_from(&row.from_name, &row.from_addr);
+            let party = row_party(row);
             let subject = row.subject.clone();
             let idx = reg.assign(row.id, |index| Citation {
                 index,
@@ -1007,7 +1060,7 @@ async fn search_emails(
             lines.push(format!(
                 "[{idx}] {marks}{} | {} | {}{clip} — {}",
                 format_date(row.date),
-                from,
+                party,
                 row.subject,
                 snippet
             ));
@@ -1513,13 +1566,14 @@ mod tests {
     fn search_header_reports_truncation_and_fallback() {
         // All matches shown: no header noise.
         assert_eq!(search_header(5, 5, false, false), "");
+        const MORE: &str = " (pass `before` to see older ones).";
         assert_eq!(
             search_header(10, 132, false, false),
-            "Showing 10 of 132 matches."
+            format!("Showing the newest 10 of 132 matching conversations{MORE}")
         );
         assert_eq!(
             search_header(10, 501, true, false),
-            "Showing 10 of 500+ matches."
+            format!("Showing the newest 10 of 500+ matching conversations{MORE}")
         );
         assert_eq!(
             search_header(3, 3, false, true),
@@ -1527,8 +1581,10 @@ mod tests {
         );
         assert_eq!(
             search_header(10, 40, false, true),
-            "No emails match all keywords — showing emails matching ANY keyword:\n\
-             Showing 10 of 40 matches."
+            format!(
+                "No emails match all keywords — showing emails matching ANY keyword:\n\
+                 Showing the newest 10 of 40 matching conversations{MORE}"
+            )
         );
     }
 
@@ -1626,5 +1682,122 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         assert!(out.contains("Newsletter") && !out.contains("Invoice"));
+    }
+
+    #[tokio::test]
+    async fn search_lists_newest_conversations_once_each() {
+        use crate::db::models::{Address, NewMessage};
+        use crate::db::queries::insert_message;
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('acc1', 'me@example.com', 'custom', 'imap.example.com', 'smtp.example.com', 0)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO folders (id, account_id, imap_name, role, display_name)
+                 VALUES (1, 'acc1', 'INBOX', 'inbox', 'Inbox'), (2, 'acc1', 'Sent', 'sent', 'Sent'),
+                        (3, 'acc1', 'Clients', NULL, 'Clients')",
+                [],
+            )?;
+            let msg = |folder: i64, uid: u32, date: i64, subject: &str| NewMessage {
+                account_id: "acc1".into(),
+                folder_id: folder,
+                uid,
+                message_id: Some(format!("<{uid}@example.com>")),
+                subject: Some(subject.into()),
+                from_name: Some("Bank".into()),
+                from_addr: Some("desk@bank.test".into()),
+                date,
+                ..Default::default()
+            };
+            // A long, keyword-dense thread from early on…
+            let mut thread = None;
+            for uid in 1..=5 {
+                let (id, t) = insert_message(
+                    conn,
+                    &msg(1, uid, uid as i64, "Bank bank account bank opening"),
+                )?
+                .unwrap();
+                let t = *thread.get_or_insert(t);
+                conn.execute(
+                    "UPDATE messages SET thread_id = ?1 WHERE id = ?2",
+                    rusqlite::params![t, id],
+                )?;
+            }
+            // …then a newer one-off notice, and the newest: a reply the user sent.
+            insert_message(conn, &msg(1, 10, 100, "Card ready at the bank"))?;
+            insert_message(
+                conn,
+                &NewMessage {
+                    from_name: Some("Me".into()),
+                    from_addr: Some("me@example.com".into()),
+                    to_addrs: vec![Address {
+                        name: Some("Branch".into()),
+                        addr: "branch@bank.test".into(),
+                    }],
+                    ..msg(2, 11, 200, "Re: card pickup")
+                },
+            )?;
+            // Filed away in a folder of the user's own.
+            insert_message(
+                conn,
+                &NewMessage {
+                    from_name: Some("Ann".into()),
+                    from_addr: Some("ann@corp.test".into()),
+                    ..msg(3, 12, 50, "Quarterly report")
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let deps = AgentDeps {
+            db,
+            engines: std::collections::HashMap::new(),
+        };
+
+        let mut reg = Registry::new();
+        let (out, count) = search_emails(&deps, &mut reg, &json!({ "query": "bank" }))
+            .await
+            .unwrap();
+        // Three conversations, newest first; the dense thread once, by its
+        // newest email — not five rows of it on top.
+        assert_eq!(count, 3, "{out}");
+        let rows: Vec<&str> = out.lines().collect();
+        assert!(rows[0].contains("to Branch <branch@bank.test>"), "{out}");
+        assert!(rows[1].contains("Card ready"), "{out}");
+        assert!(rows[2].contains("opening"), "{out}");
+
+        // A page shorter than the matches says so, and how to go further back.
+        let mut reg = Registry::new();
+        let (out, count) = search_emails(&deps, &mut reg, &json!({ "query": "bank", "limit": 2 }))
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        assert!(
+            out.starts_with("Showing the newest 2 of 3 matching conversations"),
+            "{out}"
+        );
+
+        // A user folder is reachable by its name, case aside; roles still work.
+        let mut reg = Registry::new();
+        let (out, count) = search_emails(&deps, &mut reg, &json!({ "folder": "clients" }))
+            .await
+            .unwrap();
+        assert_eq!(count, 1, "{out}");
+        assert!(out.contains("Quarterly report"));
+        let mut reg = Registry::new();
+        let (out, _) = search_emails(
+            &deps,
+            &mut reg,
+            &json!({ "folder": "sent", "after": "1970-01-01" }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.contains("card pickup") && !out.contains("Quarterly"),
+            "{out}"
+        );
     }
 }

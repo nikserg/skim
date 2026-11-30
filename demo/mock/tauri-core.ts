@@ -208,6 +208,9 @@ export function invoke<T = any>(cmd: string, args: any = {}): Promise<T> {
       return ok(null);
     case "search_messages":
       return ok(db.searchHits(args.query ?? ""));
+    case "prefetch_search_bodies":
+      db.fetchSearchBodies(args.messageIds ?? []);
+      return new Promise<T>((done) => setTimeout(() => done(undefined as T), 400));
 
     // compose
     case "create_draft":

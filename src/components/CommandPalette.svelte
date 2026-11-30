@@ -3,7 +3,8 @@
   // AI chat (the "Ask Skim AI" row on any query).
   import { api, type Citation } from "../lib/api";
   import { backdropClose } from "../lib/backdrop";
-  import { folderLabel } from "../lib/folders";
+  import { folderIcon, folderLabel } from "../lib/folders";
+  import { highlight } from "../lib/highlight";
   import { getLocale, t } from "../lib/i18n/index.svelte";
   import { ai } from "../lib/stores/ai.svelte";
   import { aiSessions } from "../lib/stores/aiSession.svelte";
@@ -15,9 +16,12 @@
 
   let input = $state("");
   let hits = $state<SearchHit[]>([]);
+  /** The query `hits` answer — highlights follow it, not the live input. */
+  let hitsQuery = $state("");
   let active = $state(0);
   let inputEl: HTMLInputElement | undefined = $state();
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let bodyTimer: ReturnType<typeof setTimeout> | null = null;
 
   // ---- AI chat mode (screen 1g) ----
   // The conversation lives in the session store, so it survives being popped
@@ -139,16 +143,36 @@
   function onInput() {
     active = 0;
     if (searchTimer) clearTimeout(searchTimer);
+    if (bodyTimer) clearTimeout(bodyTimer);
     const q = input.trim();
     if (q.length < 2) {
       hits = [];
       return;
     }
     searchTimer = setTimeout(async () => {
-      // Search the mailbox the user is looking at — the active account.
-      const result = await api.searchMessages(q, 12, mail.account?.id).catch(() => []);
-      if (input.trim() === q) hits = result;
+      const result = await search(q);
+      if (input.trim() !== q) return;
+      hits = result;
+      hitsQuery = q;
+      fillPreviews(q, result);
     }, 140);
+  }
+
+  // Search the mailbox the user is looking at — the active account.
+  const search = (q: string) => api.searchMessages(q, 12, mail.account?.id).catch(() => []);
+
+  /** Most mail's body is still on the server, so its row has no second line.
+   *  Once the query settles, pull the top few missing bodies (the user is
+   *  about to open one anyway) and redraw — once per query, never a loop. */
+  function fillPreviews(q: string, result: SearchHit[]) {
+    const missing = result.filter((h) => !h.preview).slice(0, 3).map((h) => h.messageId);
+    if (missing.length === 0) return;
+    bodyTimer = setTimeout(async () => {
+      await api.prefetchSearchBodies(missing).catch(() => {});
+      if (input.trim() !== q) return;
+      const fresh = await search(q);
+      if (input.trim() === q && fresh.length > 0) hits = fresh;
+    }, 500);
   }
 
   async function openHit(hit: SearchHit) {
@@ -216,6 +240,10 @@
     });
   }
 </script>
+
+{#snippet marked(text: string)}
+  {#each highlight(text, hitsQuery) as part, k (k)}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}
+{/snippet}
 
 <svelte:window onkeydown={onWindowKeydown} />
 
@@ -285,14 +313,16 @@
               onclick={() => activate(i)}
               onmouseenter={() => (active = i)}
             >
-              <span class="cmd-icon">✉</span>
+              <svg class="cmd-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round">
+                <path d={folderIcon(hit.folderRole)} />
+              </svg>
               <span class="hit">
                 <span class="hit-top">
-                  <span class="hit-from">{hit.fromName}</span>
-                  <span class="hit-subject">{hit.subject}</span>
+                  <span class="hit-from">{@render marked(hit.who)}</span>
+                  <span class="hit-subject">{@render marked(hit.subject)}</span>
                 </span>
-                {#if hit.snippet}
-                  <span class="hit-snippet">{hit.snippet}</span>
+                {#if hit.preview}
+                  <span class="hit-preview">{@render marked(hit.preview)}</span>
                 {/if}
               </span>
               <span class="date microlabel">{formatDate(hit.date)}</span>
@@ -398,22 +428,42 @@
     gap: 8px;
     min-width: 0;
   }
+  /* Sender gives way before the subject does: both stay on the line. */
   .hit-from {
     font-weight: 600;
-    flex-shrink: 0;
+    flex: 0 1 auto;
+    max-width: 50%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .hit-subject {
+    flex: 1 1 0;
+    min-width: 0;
     color: var(--text-dim);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .hit-snippet {
+  .hit-preview {
     font-size: 12px;
     color: var(--text-faint);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  /* Where the query matched: full-strength text with an underline; the warm
+     themes swap the underline for their highlighter bar. Never violet — that's AI's. */
+  mark {
+    background: none;
+    color: var(--text);
+    text-decoration: underline 2px var(--text-faint);
+    text-underline-offset: 3px;
+  }
+  :global(:root[data-theme="warm-light"]) mark,
+  :global(:root[data-theme="warm-dark"]) mark {
+    text-decoration: none;
+    background: linear-gradient(transparent 58%, var(--hl-1) 58%);
   }
   .date {
     flex-shrink: 0;

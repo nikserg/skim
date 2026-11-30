@@ -83,9 +83,13 @@ pub enum SyncCommand {
         /// queued behind other work — the part of the wait the fetch can't.
         queued_at: std::time::Instant,
     },
-    /// Pull the bodies of messages that just arrived, before they are clicked.
+    /// Pull the bodies of messages that just arrived (or that search just
+    /// listed), before they are clicked.
     PrefetchBodies {
         message_pks: Vec<i64>,
+        /// Dropped once the batch is over — however it ended — which is the
+        /// signal a waiting caller gets. Merged batches carry all of theirs.
+        done: Vec<oneshot::Sender<()>>,
     },
     /// Get the fetch connection ready for a click that is probably coming.
     WarmFetch,
@@ -118,6 +122,19 @@ impl SyncHandle {
     /// have to pay for a login. Free when the connection is already warm.
     pub fn warm_fetch(&self) {
         let _ = self.fetch_tx.send(SyncCommand::WarmFetch);
+    }
+    /// Prefetch these bodies on the fetch connection, giving way to clicks as
+    /// arrival prefetch does, and wait until the batch is over. Best effort:
+    /// whatever it couldn't fetch simply stays unfetched.
+    pub async fn prefetch_bodies(&self, message_pks: Vec<i64>) {
+        let (done, rx) = oneshot::channel();
+        let sent = self.fetch_tx.send(SyncCommand::PrefetchBodies {
+            message_pks,
+            done: vec![done],
+        });
+        if sent.is_ok() {
+            let _ = tokio::time::timeout(BODY_FETCH_WAIT, rx).await;
+        }
     }
     pub async fn fetch_body(&self, message_pk: i64) -> Result<()> {
         let (respond, rx) = oneshot::channel();
@@ -196,15 +213,25 @@ impl FetchQueue {
             return self.backlog.remove(i);
         }
         match self.backlog.pop_front()? {
-            SyncCommand::PrefetchBodies { mut message_pks } => {
-                self.backlog.retain(|cmd| match cmd {
-                    SyncCommand::PrefetchBodies { message_pks: more } => {
-                        message_pks.extend_from_slice(more);
-                        false
+            SyncCommand::PrefetchBodies {
+                mut message_pks,
+                mut done,
+            } => {
+                let mut rest = VecDeque::with_capacity(self.backlog.len());
+                for cmd in self.backlog.drain(..) {
+                    match cmd {
+                        SyncCommand::PrefetchBodies {
+                            message_pks: more,
+                            done: more_done,
+                        } => {
+                            message_pks.extend(more);
+                            done.extend(more_done);
+                        }
+                        cmd => rest.push_back(cmd),
                     }
-                    _ => true,
-                });
-                Some(SyncCommand::PrefetchBodies { message_pks })
+                }
+                self.backlog = rest;
+                Some(SyncCommand::PrefetchBodies { message_pks, done })
             }
             cmd => Some(cmd),
         }
@@ -459,8 +486,9 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
                         }
                         let _ = respond.send(result);
                     }
-                    SyncCommand::PrefetchBodies { message_pks } => {
+                    SyncCommand::PrefetchBodies { message_pks, done } => {
                         fetcher.prefetch_bodies(&message_pks, &mut queue).await;
+                        drop(done); // tells any waiting caller the batch is over
                     }
                     SyncCommand::Keepalive => fetcher.keepalive().await,
                     SyncCommand::WarmFetch => {
@@ -1556,6 +1584,7 @@ impl Engine {
                 if let Some(tx) = &self.prefetch_tx {
                     let _ = tx.send(SyncCommand::PrefetchBodies {
                         message_pks: inserted.iter().map(|(pk, _)| *pk).collect(),
+                        done: Vec::new(),
                     });
                 }
             }
@@ -3803,6 +3832,7 @@ mod fetch_queue_tests {
     fn prefetch(pks: &[i64]) -> SyncCommand {
         SyncCommand::PrefetchBodies {
             message_pks: pks.to_vec(),
+            done: Vec::new(),
         }
     }
 
@@ -3833,13 +3863,49 @@ mod fetch_queue_tests {
             prefetch(&[2, 3]),
         ]);
         match queue.take_next() {
-            Some(SyncCommand::PrefetchBodies { message_pks }) => {
+            Some(SyncCommand::PrefetchBodies { message_pks, .. }) => {
                 assert_eq!(message_pks, vec![1, 2, 3])
             }
             _ => panic!("expected the merged prefetch"),
         }
         assert!(matches!(queue.take_next(), Some(SyncCommand::WarmFetch)));
         assert!(queue.take_next().is_none());
+    }
+
+    #[test]
+    fn merged_prefetches_tell_every_waiter_when_done() {
+        let (a, mut a_rx) = oneshot::channel();
+        let (b, mut b_rx) = oneshot::channel();
+        let mut queue = queue_of(vec![
+            SyncCommand::PrefetchBodies {
+                message_pks: vec![1],
+                done: vec![a],
+            },
+            SyncCommand::PrefetchBodies {
+                message_pks: vec![2],
+                done: vec![b],
+            },
+        ]);
+        let batch = queue.take_next();
+        // Still running: nobody has been told yet.
+        assert!(matches!(
+            a_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            b_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(batch);
+        // Over: both callers hear it, though only one batch ran.
+        assert!(matches!(
+            a_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(matches!(
+            b_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
     }
 
     #[test]

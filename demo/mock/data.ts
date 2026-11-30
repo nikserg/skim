@@ -387,6 +387,13 @@ export function renderedBody(messageId: number) {
 }
 
 // --- Search (command palette) ---------------------------------------------
+// Like real mail, one result's body is still "on the server" until the
+// palette asks for it (prefetch_search_bodies) — its row has no second line.
+const remoteBodies = new Set([1071]);
+export function fetchSearchBodies(ids: number[]) {
+  for (const id of ids) remoteBodies.delete(id);
+}
+
 export function searchHits(query: string) {
   const all = [
     {
@@ -397,7 +404,7 @@ export function searchHits(query: string) {
       fromName: "Anna Weber",
       fromAddr: "anna.weber@northwind.example",
       date: NOW - 2 * H,
-      snippet: "Landing page copy, pricing page, and the launch email still need an owner…",
+      body: "Landing page copy, pricing page, and the launch email still need an owner…",
     },
     {
       messageId: 1031,
@@ -407,7 +414,7 @@ export function searchHits(query: string) {
       fromName: "Priya Nair",
       fromAddr: "priya@brightwave.io",
       date: NOW - 9 * H,
-      snippet: "Moved the onboarding design review to Friday at 10:00 so everyone can join…",
+      body: "Moved the onboarding design review to Friday at 10:00 so everyone can join…",
     },
     {
       messageId: 1071,
@@ -417,14 +424,20 @@ export function searchHits(query: string) {
       fromName: "Sofia Ramos",
       fromAddr: "sofia@brightwave.io",
       date: NOW - 3 * D,
-      snippet: "Booking closes Monday — please confirm your travel dates…",
+      body: "Booking closes Monday — please confirm your travel dates…",
     },
   ];
   const q = query.toLowerCase();
-  const hits = all.filter(
-    (h) => h.subject.toLowerCase().includes(q) || h.snippet.toLowerCase().includes(q) || h.fromName.toLowerCase().includes(q),
-  );
-  return hits.length > 0 ? hits : all.slice(0, 2);
+  const has = (s: string) => s.toLowerCase().includes(q);
+  // Backend shape: who/folderRole/preview (the body line, always shown).
+  const toHit = ({ body, fromName, fromAddr: _addr, ...h }: (typeof all)[number]) => ({
+    ...h,
+    folderRole: "inbox",
+    who: fromName,
+    preview: remoteBodies.has(h.messageId) ? null : body,
+  });
+  const hits = all.filter((h) => has(h.subject) || has(h.body) || has(h.fromName));
+  return (hits.length > 0 ? hits : all.slice(0, 2)).map(toHit);
 }
 
 // --- Drafts ---------------------------------------------------------------

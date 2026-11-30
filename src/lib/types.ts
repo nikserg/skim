@@ -164,11 +164,14 @@ export interface SearchHit {
   messageId: number;
   threadId: number | null;
   folderId: number;
+  /** Role of the message's folder — the row's icon. */
+  folderRole: string | null;
+  /** The sender, or the recipients for mail we sent. */
+  who: string;
   subject: string;
-  fromName: string;
-  fromAddr: string;
   date: number;
-  snippet: string;
+  /** Second line: body around the match, or the message's opening line. */
+  preview: string | null;
 }
 
 export interface Draft {
