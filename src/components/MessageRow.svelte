@@ -57,16 +57,16 @@
         {#if badge}
           <span class="acct" style:background="var(--acct-{badge.color})">{badge.letter}</span>
         {/if}
-        {thread.fromName}
+        <bdi>{thread.fromName}</bdi>
         {#if thread.messageCount > 1}<span class="mcount">{thread.messageCount}</span>{/if}
       </span>
       <span class="date">{formatDate(thread.date)}</span>
     </div>
     <div class="subject">
       {#if thread.isStarred}<span class="star">★</span>{/if}
-      {thread.subject}
+      <bdi>{thread.subject}</bdi>
     </div>
-    <div class="snippet">{thread.snippet}</div>
+    <div class="snippet"><bdi>{thread.snippet}</bdi></div>
   </button>
 </div>
 

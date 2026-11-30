@@ -84,6 +84,10 @@ a {
   user-select: text;
   cursor: text;
 }
+/* An answer in Persian or Arabic runs right-to-left, one paragraph at a time. */
+.md-body :is(.md-p, .md-h, .md-li) {
+  unicode-bidi: plaintext;
+}
 .md-body .md-p {
   margin: 0 0 3px;
 }
