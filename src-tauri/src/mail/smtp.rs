@@ -130,7 +130,10 @@ pub fn build_message(
     }
 
     let message = if attachments.is_empty() {
-        builder.body(draft.body.clone())
+        // A real text/plain part, not `builder.body()`: that one emits neither
+        // MIME-Version nor Content-Type, so receivers fall back to US-ASCII
+        // and any non-ASCII text arrives as mojibake.
+        builder.singlepart(SinglePart::plain(draft.body.clone()))
     } else {
         let mut multipart = MultiPart::mixed().singlepart(SinglePart::plain(draft.body.clone()));
         for (filename, mime_type, bytes) in attachments {
@@ -332,6 +335,20 @@ mod tests {
         let text = String::from_utf8_lossy(&raw);
         assert!(!text.to_ascii_lowercase().contains("multipart/mixed"));
         assert!(text.contains("Body text"));
+    }
+
+    #[test]
+    fn plain_message_declares_utf8_and_round_trips() {
+        let mut d = draft();
+        d.body = "Perdoneu, però no sé si és gràfic. 你好，世界".into();
+        let raw = build_message(&account(), &d, &no_refs(), &[], None, false).unwrap();
+        let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        assert!(text.contains("mime-version: 1.0"), "{text}");
+        assert!(text.contains("charset=utf-8"), "{text}");
+        let parsed = mail_parser::MessageParser::default()
+            .parse(&raw)
+            .expect("parsable message");
+        assert_eq!(parsed.body_text(0).as_deref(), Some(d.body.as_str()));
     }
 
     #[test]
