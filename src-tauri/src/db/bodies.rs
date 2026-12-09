@@ -302,7 +302,10 @@ pub fn get_attachment_by_cid(
 ) -> rusqlite::Result<Option<AttachmentFile>> {
     conn.query_row(
         "SELECT filename, mime_type, cache_path FROM attachments
-         WHERE message_id = ?1 AND content_id = ?2 COLLATE NOCASE",
+         WHERE message_id = ?1 AND content_id = ?2 COLLATE NOCASE
+         -- Exact spelling first: two parts may differ only in case.
+         ORDER BY content_id = ?2 DESC, id
+         LIMIT 1",
         params![message_pk, content_id],
         |r| {
             Ok(AttachmentFile {
@@ -684,6 +687,20 @@ mod cid_tests {
                 assert_eq!(got.cache_path.as_deref(), Some("x.png"));
             }
             assert!(get_attachment_by_cid(conn, id, "other@x")?.is_none());
+
+            // Two parts differing only in case: each exact id gets its own part.
+            for (cid, path) in [("Logo@example", "upper.png"), ("logo@example", "lower.png")] {
+                conn.execute(
+                    "INSERT INTO attachments (message_id, part_id, filename, mime_type, size,
+                                              content_id, is_inline, cache_path)
+                     VALUES (?1, ?2, 'logo.png', 'image/png', 4, ?2, 1, ?3)",
+                    params![id, cid, path],
+                )?;
+            }
+            for (cid, path) in [("Logo@example", "upper.png"), ("logo@example", "lower.png")] {
+                let got = get_attachment_by_cid(conn, id, cid)?.expect(cid);
+                assert_eq!(got.cache_path.as_deref(), Some(path), "{cid}");
+            }
             Ok(())
         })
         .unwrap();
