@@ -245,10 +245,17 @@ pub fn sanitize_email_html(
                 return None;
             }
             if element == "img" && attribute == "src" {
-                let lower = value.trim().to_lowercase();
-                if let Some(cid) = lower.strip_prefix("cid:") {
+                let trimmed = value.trim();
+                // The scheme is case-insensitive, the content id is not: keep
+                // its spelling, or Outlook's mixed-case ids never match.
+                if let Some(cid) = trimmed
+                    .get(..4)
+                    .filter(|scheme| scheme.eq_ignore_ascii_case("cid:"))
+                    .map(|_| &trimmed[4..])
+                {
                     return Some(Cow::Owned(cid_url(message_id, cid.trim())));
                 }
+                let lower = trimmed.to_lowercase();
                 if lower.starts_with("data:image/") {
                     return Some(Cow::Owned(value.to_string()));
                 }
@@ -341,6 +348,21 @@ mod tests {
         let s = sanitize_email_html("<img src=\"cid:logo@corp\">", 42, false);
         assert_eq!(s.blocked_images, 0);
         assert!(s.html.contains("http://skim-cid.localhost/42/logo%40corp"));
+    }
+
+    #[test]
+    fn keeps_the_case_of_a_mixed_case_cid() {
+        let s = sanitize_email_html(
+            "<img src=\"CID:67BC238C@6FE36411.78FD156B00000000.png\">",
+            7,
+            false,
+        );
+        assert!(
+            s.html
+                .contains("http://skim-cid.localhost/7/67BC238C%406FE36411.78FD156B00000000.png"),
+            "{}",
+            s.html
+        );
     }
 
     #[test]
