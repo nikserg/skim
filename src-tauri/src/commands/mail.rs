@@ -618,17 +618,59 @@ pub async fn report_spam(
 }
 
 /// The accounts these messages belong to — one entry unless a selection somehow
-/// spans mailboxes, and the folders they currently sit in.
-fn message_origin(
-    conn: &mut rusqlite::Connection,
-    ids: &[i64],
-) -> rusqlite::Result<(Vec<String>, Vec<i64>)> {
+/// spans mailboxes.
+fn message_accounts(conn: &mut rusqlite::Connection, ids: &[i64]) -> rusqlite::Result<Vec<String>> {
     let groups = bodies::resolve_uids(conn, ids)?;
-    let sources: Vec<i64> = groups.iter().map(|g| g.folder_id).collect();
     let mut accounts: Vec<String> = groups.into_iter().map(|g| g.account_id).collect();
     accounts.sort();
     accounts.dedup();
-    Ok((accounts, sources))
+    Ok(accounts)
+}
+
+/// The one folder that already holds every message being moved, if there is
+/// one: filing them there again would do nothing. `sources` pairs each folder
+/// the messages sit in with its role. Copies in Sent don't count — a thread you
+/// replied to still lives "in Inbox" as far as the user is concerned — unless
+/// Sent is all there is.
+fn folder_holding_all(sources: &[(i64, Option<&str>)]) -> Option<i64> {
+    let not_sent: Vec<i64> = sources
+        .iter()
+        .filter(|(_, role)| *role != Some("sent"))
+        .map(|(id, _)| *id)
+        .collect();
+    let mut relevant = if not_sent.is_empty() {
+        sources.iter().map(|(id, _)| *id).collect()
+    } else {
+        not_sent
+    };
+    relevant.sort_unstable();
+    relevant.dedup();
+    match relevant[..] {
+        [only] => Some(only),
+        _ => None,
+    }
+}
+
+/// The messages among `ids` that are not already in `folder_id`.
+fn not_in_folder(
+    conn: &rusqlite::Connection,
+    ids: &[i64],
+    folder_id: i64,
+) -> rusqlite::Result<Vec<i64>> {
+    use rusqlite::OptionalExtension;
+    let mut stmt =
+        conn.prepare_cached("SELECT 1 FROM messages WHERE id = ?1 AND folder_id = ?2")?;
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let there = stmt
+            .query_row(rusqlite::params![id, folder_id], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !there {
+            out.push(id);
+        }
+    }
+    Ok(out)
 }
 
 /// Turn a name the user typed into the pair the database stores: the wire name
@@ -813,7 +855,9 @@ pub async fn delete_folder(
 /// carry synthetic negative ids, and a thread row never says which folder its
 /// messages live in.
 ///
-/// Excluded: the folders the messages are already in, the "all mail" role (it is
+/// Excluded: the folder that already holds all of the messages (a thread partly
+/// filed somewhere still offers that folder — it is where the rest belongs),
+/// Sent when the selection includes your own replies, the "all mail" role (it is
 /// deliberately never synced), Starred (a server-side view, not a destination)
 /// and Drafts. Inbox stays — moving back into it is how you un-archive.
 #[tauri::command]
@@ -833,16 +877,31 @@ pub async fn move_targets(
             let [account_id] = accounts[..] else {
                 return Ok(Vec::new());
             };
-            let sources: Vec<i64> = groups.iter().map(|g| g.folder_id).collect();
-            let folders = queries::list_folders(conn, account_id)?
-                .into_iter()
-                .filter(|f| !sources.contains(&f.id))
+            let all = queries::list_folders(conn, account_id)?;
+            let role_of = |id: i64| {
+                all.iter()
+                    .find(|f| f.id == id)
+                    .and_then(|f| f.role.as_deref())
+            };
+            let sources: Vec<(i64, Option<&str>)> = groups
+                .iter()
+                .map(|g| (g.folder_id, role_of(g.folder_id)))
+                .collect();
+            let holding_all = folder_holding_all(&sources);
+            let folders = all
+                .iter()
+                .filter(|f| Some(f.id) != holding_all)
+                .filter(|f| {
+                    !(f.role.as_deref() == Some("sent")
+                        && sources.iter().any(|(id, _)| *id == f.id))
+                })
                 .filter(|f| {
                     !matches!(
                         f.role.as_deref(),
                         Some("all") | Some("starred") | Some("drafts")
                     )
                 })
+                .cloned()
                 .collect();
             Ok(folders)
         })
@@ -864,9 +923,9 @@ pub async fn move_messages(
     // Resolve the account before writing anything: creating the folder needs it,
     // and it rules out a cross-account move up front.
     let ids = message_ids.clone();
-    let (accounts, sources) = state
+    let accounts = state
         .db
-        .call(move |conn| message_origin(conn, &ids))
+        .call(move |conn| message_accounts(conn, &ids))
         .await?;
     let account_id = match accounts.as_slice() {
         [only] => only.clone(),
@@ -933,11 +992,16 @@ pub async fn move_messages(
         }
     };
 
-    // Filing mail where it already is does nothing — and must not go through
-    // queue_op, whose optimistic step deletes the local rows for a move that
-    // will then no-op on the server, hiding the mail until a full resync.
-    // Reachable by typing the current folder's own name into the create row.
-    if sources.contains(&dest_folder_id) {
+    // Messages already in the destination stay put: filing them there again
+    // does nothing, and must not go through queue_op, whose optimistic step
+    // deletes the local rows for a move that will then no-op on the server,
+    // hiding the mail until a full resync. The rest of the selection moves —
+    // a thread partly filed in "Projects" gets its new replies filed there too.
+    let message_ids = state
+        .db
+        .call(move |conn| not_in_folder(conn, &message_ids, dest_folder_id))
+        .await?;
+    if message_ids.is_empty() {
         return Ok(());
     }
 
@@ -1127,4 +1191,68 @@ pub async fn sync_now(state: State<'_, AppState>, account_id: Option<String>) ->
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::{folder_holding_all, not_in_folder};
+    use crate::db::Db;
+
+    #[test]
+    fn a_partly_filed_thread_hides_no_folder() {
+        // Older messages in "Projects" (2), the new reply in Inbox (1).
+        assert_eq!(folder_holding_all(&[(2, None), (1, Some("inbox"))]), None);
+    }
+
+    #[test]
+    fn the_folder_holding_everything_is_hidden() {
+        assert_eq!(folder_holding_all(&[(1, Some("inbox"))]), Some(1));
+        // Your own replies in Sent don't make the Inbox a destination again.
+        assert_eq!(
+            folder_holding_all(&[(1, Some("inbox")), (5, Some("sent")), (1, Some("inbox"))]),
+            Some(1)
+        );
+        // Only Sent copies selected: Sent is where they all are.
+        assert_eq!(folder_holding_all(&[(5, Some("sent"))]), Some(5));
+        assert_eq!(folder_holding_all(&[]), None);
+    }
+
+    #[test]
+    fn messages_already_in_the_destination_are_skipped() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('a1', 'me@example.com', 'custom', 'imap.example.com',
+                         'smtp.example.com', 0)",
+                [],
+            )?;
+            let folder = |name: &str| -> rusqlite::Result<i64> {
+                conn.execute(
+                    "INSERT INTO folders (account_id, imap_name, display_name, unread_count,
+                                          sort_order)
+                     VALUES ('a1', ?1, ?1, 0, 0)",
+                    [name],
+                )?;
+                Ok(conn.last_insert_rowid())
+            };
+            let inbox = folder("INBOX")?;
+            let projects = folder("Projects")?;
+            let message = |folder_id: i64, uid: i64| -> rusqlite::Result<i64> {
+                conn.execute(
+                    "INSERT INTO messages (account_id, folder_id, uid, date, is_read,
+                                           is_starred, has_attachments, body_state)
+                     VALUES ('a1', ?1, ?2, 0, 0, 0, 0, 1)",
+                    rusqlite::params![folder_id, uid],
+                )?;
+                Ok(conn.last_insert_rowid())
+            };
+            let filed = message(projects, 1)?;
+            let reply = message(inbox, 2)?;
+            assert_eq!(not_in_folder(conn, &[filed, reply], projects)?, vec![reply]);
+            assert!(not_in_folder(conn, &[filed], projects)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
 }
