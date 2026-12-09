@@ -155,10 +155,7 @@ pub fn run() {
                 responder.respond(match tokio::fs::read(&path).await {
                     Ok(bytes) => tauri::http::Response::builder()
                         .status(200)
-                        .header(
-                            "content-type",
-                            mime.as_deref().unwrap_or("application/octet-stream"),
-                        )
+                        .header("content-type", inline_image_type(mime.as_deref(), &bytes))
                         .body(bytes)
                         .unwrap_or_else(|_| not_found()),
                     Err(_) => not_found(),
@@ -477,6 +474,27 @@ fn setup_tray(app: &tauri::AppHandle, locale: &str) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Content type for a cached inline part. Many senders file embedded images
+/// as `application/octet-stream`, which the iframe will not paint, so when the
+/// stored type is not an image the common formats are recognized by their
+/// magic bytes.
+fn inline_image_type<'a>(stored: Option<&'a str>, bytes: &[u8]) -> &'a str {
+    if let Some(mime) = stored.filter(|m| m.to_ascii_lowercase().starts_with("image/")) {
+        return mime;
+    }
+    if bytes.starts_with(b"\x89PNG") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        stored.unwrap_or("application/octet-stream")
+    }
+}
+
 fn urlencoding_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
@@ -496,4 +514,37 @@ fn urlencoding_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inline_image_type;
+
+    #[test]
+    fn inline_image_type_trusts_a_stored_image_type() {
+        assert_eq!(
+            inline_image_type(Some("image/png"), b"whatever"),
+            "image/png"
+        );
+    }
+
+    #[test]
+    fn inline_image_type_sniffs_mislabelled_images() {
+        let octet = Some("application/octet-stream");
+        assert_eq!(inline_image_type(octet, b"\x89PNG\r\n\x1a\n"), "image/png");
+        assert_eq!(
+            inline_image_type(octet, &[0xFF, 0xD8, 0xFF, 0xE0]),
+            "image/jpeg"
+        );
+        assert_eq!(inline_image_type(None, b"GIF89a"), "image/gif");
+        assert_eq!(
+            inline_image_type(octet, b"RIFF\0\0\0\0WEBPVP8 "),
+            "image/webp"
+        );
+        assert_eq!(
+            inline_image_type(octet, b"%PDF-1.7"),
+            "application/octet-stream"
+        );
+        assert_eq!(inline_image_type(None, b""), "application/octet-stream");
+    }
 }

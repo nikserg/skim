@@ -302,7 +302,7 @@ pub fn get_attachment_by_cid(
 ) -> rusqlite::Result<Option<AttachmentFile>> {
     conn.query_row(
         "SELECT filename, mime_type, cache_path FROM attachments
-         WHERE message_id = ?1 AND content_id = ?2",
+         WHERE message_id = ?1 AND content_id = ?2 COLLATE NOCASE",
         params![message_pk, content_id],
         |r| {
             Ok(AttachmentFile {
@@ -566,7 +566,7 @@ mod translation_tests {
     use super::*;
     use crate::db::Db;
 
-    fn seed_message(conn: &Connection) -> i64 {
+    pub(super) fn seed_message(conn: &Connection) -> i64 {
         conn.execute(
             "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
              VALUES ('a1', 'me@example.com', 'custom', 'imap.example.com', 'smtp.example.com', 0)",
@@ -653,6 +653,37 @@ mod translation_tests {
             )?;
             conn.execute("DELETE FROM messages WHERE id = ?1", params![id])?;
             assert!(get_translation(conn, id, "ru")?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cid_tests {
+    use super::*;
+    use crate::db::Db;
+
+    #[test]
+    fn finds_an_inline_part_whatever_the_case_of_its_content_id() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let id = translation_tests::seed_message(conn);
+            conn.execute(
+                "INSERT INTO attachments (message_id, part_id, filename, mime_type, size,
+                                          content_id, is_inline, cache_path)
+                 VALUES (?1, '2', 'image001.png', 'image/png', 4,
+                         '67BC238C@6FE36411.78FD156B00000000.png', 1, 'x.png')",
+                params![id],
+            )?;
+            for cid in [
+                "67BC238C@6FE36411.78FD156B00000000.png",
+                "67bc238c@6fe36411.78fd156b00000000.png",
+            ] {
+                let got = get_attachment_by_cid(conn, id, cid)?.expect(cid);
+                assert_eq!(got.cache_path.as_deref(), Some("x.png"));
+            }
+            assert!(get_attachment_by_cid(conn, id, "other@x")?.is_none());
             Ok(())
         })
         .unwrap();
