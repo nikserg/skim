@@ -197,11 +197,19 @@ pub fn build_unsubscribe_mail(account: &Account, to: &str, subject: &str) -> Res
     Ok(message.formatted())
 }
 
+/// Port 465 is implicit TLS everywhere, so it outranks the stored setting: the
+/// connect form lets the port be typed in but not the security mode, and
+/// STARTTLS on 465 just hangs.
+fn uses_implicit_tls(account: &Account) -> bool {
+    account.smtp_port == 465 || account.smtp_security == "tls"
+}
+
 /// Submit raw MIME over SMTP.
 pub async fn send(account: &Account, credentials: &Credentials, raw: &[u8]) -> Result<()> {
-    let mut builder = match account.smtp_security.as_str() {
-        "tls" => AsyncSmtpTransport::<Tokio1Executor>::relay(&account.smtp_host),
-        _ => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&account.smtp_host),
+    let mut builder = if uses_implicit_tls(account) {
+        AsyncSmtpTransport::<Tokio1Executor>::relay(&account.smtp_host)
+    } else {
+        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&account.smtp_host)
     }
     .map_err(|e| SkimError::other("send", format!("SMTP setup failed: {e}")))?
     .port(account.smtp_port);
@@ -305,6 +313,19 @@ mod tests {
             auth_kind: "password".into(),
             signature: None,
         }
+    }
+
+    #[test]
+    fn port_465_is_implicit_tls_whatever_was_stored() {
+        let with = |port, security: &str| Account {
+            smtp_port: port,
+            smtp_security: security.into(),
+            ..account()
+        };
+        assert!(uses_implicit_tls(&with(465, "starttls")));
+        assert!(uses_implicit_tls(&with(465, "tls")));
+        assert!(uses_implicit_tls(&with(2465, "tls")));
+        assert!(!uses_implicit_tls(&with(587, "starttls")));
     }
 
     fn draft() -> Draft {
