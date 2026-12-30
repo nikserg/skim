@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { folderLabel } from "../lib/folders";
   import { t } from "../lib/i18n/index.svelte";
   import { ai } from "../lib/stores/ai.svelte";
@@ -84,6 +85,26 @@
     void mail.groupThreads;
     if (rowsEl) rowsEl.scrollTop = 0;
     scrollTop = 0;
+  });
+
+  // Keep the highlighted row on screen as J/K (or a delete) moves it. Follows
+  // the highlight only: the list refreshing must not undo the user's scrolling.
+  $effect(() => {
+    const threadId = mail.selectedThreadId;
+    const messageId = mail.selectedMessageId;
+    if (threadId === null) return;
+    untrack(() => {
+      const row = rowsEl?.querySelector(".row-wrap.selected");
+      if (row) {
+        row.scrollIntoView({ block: "nearest" });
+        return;
+      }
+      // Outside the rendered window: there is no element to ask, so go by height.
+      const index = mail.threads.findIndex((r) =>
+        mail.groupThreads ? r.id === threadId : r.messageId === messageId,
+      );
+      if (rowsEl && index !== -1) rowsEl.scrollTop = index * rowH;
+    });
   });
 
   function onScroll() {
