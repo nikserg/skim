@@ -45,6 +45,20 @@ const EXCHANGE_ONLINE: ServerPreset = ServerPreset {
     supports_oauth: true,
 };
 
+/// NetEase's free mailboxes. SMTP is implicit TLS only: 587 never answers.
+const fn netease(imap_host: &'static str, smtp_host: &'static str) -> ServerPreset {
+    ServerPreset {
+        provider: "netease",
+        imap_host,
+        imap_port: 993,
+        smtp_host,
+        smtp_port: 465,
+        smtp_security: "tls",
+        needs_app_password: true,
+        supports_oauth: false,
+    }
+}
+
 /// Well-known server settings by mail domain.
 pub fn lookup(email: &str) -> Option<ServerPreset> {
     let domain = email.rsplit('@').next()?.to_lowercase();
@@ -80,6 +94,9 @@ pub fn lookup(email: &str) -> Option<ServerPreset> {
             needs_app_password: true,
             supports_oauth: false,
         },
+        "163.com" => netease("imap.163.com", "smtp.163.com"),
+        "126.com" => netease("imap.126.com", "smtp.126.com"),
+        "yeah.net" => netease("imap.yeah.net", "smtp.yeah.net"),
         _ => return None,
     };
     Some(preset)
@@ -196,6 +213,10 @@ mod tests {
         let outlook = lookup("a@Outlook.com").expect("outlook preset");
         assert_eq!(outlook.provider, "outlook");
         assert_eq!(outlook.smtp_host, "smtp-mail.outlook.com");
+
+        let netease = lookup("a@163.com").expect("netease preset");
+        assert_eq!(netease.imap_host, "imap.163.com");
+        assert_eq!((netease.smtp_port, netease.smtp_security), (465, "tls"));
 
         assert!(lookup("a@contoso.com").is_none());
     }

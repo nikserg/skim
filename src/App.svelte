@@ -380,6 +380,10 @@
     // (archive/reply/star…) act on the draft being edited.
     if (mail.selectedFolder?.role === "drafts" && draftEditorId !== null) return;
 
+    // The highlight moves on to the next mail after each of these, so a key held
+    // down a moment too long would go on to clear the list, with no undo.
+    if (e.repeat && (e.code === "KeyE" || ["#", "Delete", "!"].includes(e.key))) return;
+
     switch (e.code) {
       case "KeyJ":
         moveSelection(1);

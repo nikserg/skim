@@ -134,10 +134,16 @@ pub async fn login(
     let client = connect(host, port).await?;
     let attempt = async {
         match credentials {
-            Credentials::Password(password) => client
-                .login(user, password)
-                .await
-                .map_err(|(e, _)| SkimError::other("auth", format!("sign-in failed: {e}"))),
+            Credentials::Password(password) => {
+                let mut session = client
+                    .login(user, password)
+                    .await
+                    .map_err(|(e, _)| SkimError::other("auth", format!("sign-in failed: {e}")))?;
+                // OAuth sessions skip this: they are only ever Google's or
+                // Microsoft's, which don't need it, and it costs round trips.
+                identify(&mut session).await;
+                Ok(session)
+            }
             Credentials::OauthToken(token) => {
                 let auth = Xoauth2 {
                     user,
@@ -154,6 +160,30 @@ pub async fn login(
     tokio::time::timeout(LOGIN_TIMEOUT, attempt)
         .await
         .map_err(|_| SkimError::other("auth", format!("{host} did not answer the sign-in")))?
+}
+
+/// Tell the server which client this is (RFC 2971), if it knows the command.
+/// NetEase (163.com, 126.com, yeah.net) accepts the login without it but then
+/// refuses to open any mailbox: "SELECT Unsafe Login". Best effort: a server
+/// that rejects it has still signed us in.
+async fn identify<T>(session: &mut async_imap::Session<T>)
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let result = async {
+        if session.capabilities().await?.has_str("ID") {
+            session
+                .id([
+                    ("name", Some("Skim")),
+                    ("version", Some(env!("CARGO_PKG_VERSION"))),
+                ])
+                .await?;
+        }
+        Ok::<_, async_imap::error::Error>(())
+    };
+    if let Err(e) = result.await {
+        tracing::debug!("IMAP ID failed: {e}");
+    }
 }
 
 /// Turn an XOAUTH2 failure into a user-facing error. Exchange Online answers a
@@ -299,6 +329,61 @@ mod tests {
         let err = connect_starttls("127.0.0.1", port).await.unwrap_err();
         assert_eq!(err.code(), "starttls_unsupported", "{err}");
         server.await.unwrap();
+    }
+
+    /// Signs in to a scripted server advertising `capabilities`, identifies,
+    /// opens INBOX, and returns the commands the server saw, tags stripped.
+    async fn commands_after_login(capabilities: &'static str) -> Vec<String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(sock);
+            reader.get_mut().write_all(b"* OK ready\r\n").await.unwrap();
+            let mut seen = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    return seen;
+                }
+                let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                let untagged = match command.split(' ').next().unwrap() {
+                    "CAPABILITY" => format!("* CAPABILITY {capabilities}\r\n"),
+                    "ID" => "* ID NIL\r\n".to_string(),
+                    "SELECT" => "* 0 EXISTS\r\n".to_string(),
+                    _ => String::new(),
+                };
+                let reply = format!("{untagged}{tag} OK done\r\n");
+                reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                seen.push(command.to_string());
+            }
+        });
+        let tcp = tcp_connect("127.0.0.1", port).await.unwrap();
+        let mut client = async_imap::Client::new(tcp);
+        read_greeting(&mut client, "127.0.0.1").await.unwrap();
+        let mut session = client.login("user", "pass").await.map_err(|e| e.0).unwrap();
+        identify(&mut session).await;
+        session.select("INBOX").await.unwrap();
+        drop(session);
+        server.await.unwrap()
+    }
+
+    /// Issue #78: NetEase refuses SELECT until the client has sent ID.
+    #[tokio::test]
+    async fn id_is_sent_before_the_first_select() {
+        let seen = commands_after_login("IMAP4rev1 ID UIDPLUS").await;
+        let id = seen.iter().position(|c| c.starts_with("ID (")).expect("ID");
+        let select = seen.iter().position(|c| c.starts_with("SELECT")).unwrap();
+        assert!(id < select, "{seen:?}");
+        assert!(seen[id].contains(r#""name" "Skim""#), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn id_is_not_sent_to_servers_that_do_not_offer_it() {
+        let seen = commands_after_login("IMAP4rev1 IDLE").await;
+        assert!(!seen.iter().any(|c| c.starts_with("ID ")), "{seen:?}");
+        assert!(seen.iter().any(|c| c.starts_with("SELECT")), "{seen:?}");
     }
 
     /// Direct repro of issue #19: a plaintext IMAP greeting where a TLS

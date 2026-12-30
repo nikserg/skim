@@ -451,6 +451,28 @@ async function setGroupThreads(on: boolean) {
   }
 }
 
+/** Take rows off the list. When the highlighted one goes, the highlight passes
+ *  to the row that moves up into its place (or the new last row), so the reader
+ *  carries on from where they were instead of from the top.
+ *  Drafts are the exception: highlighting one opens it for editing, and sending
+ *  a draft must not open another. */
+function dropRows(gone: (row: ThreadRow) => boolean) {
+  const at = state.threads.findIndex((r) =>
+    state.groupThreads ? r.id === state.selectedThreadId : r.messageId === state.selectedMessageId,
+  );
+  if (at !== -1 && gone(state.threads[at])) {
+    const role = state.folders.find((f) => f.id === state.selectedFolderId)?.role;
+    const next =
+      role === "drafts"
+        ? undefined
+        : (state.threads.slice(at + 1).find((r) => !gone(r)) ??
+          state.threads.slice(0, at).reverse().find((r) => !gone(r)));
+    state.selectedThreadId = next?.id ?? null;
+    state.selectedMessageId = next?.messageId ?? null;
+  }
+  state.threads = state.threads.filter((r) => !gone(r));
+}
+
 export const mail = {
   get booted() {
     return state.booted;
@@ -685,7 +707,8 @@ export const mail = {
    *  Every row of the thread goes: the callers all act on the whole thread. */
   removeThreadFromList(threadId: number) {
     const gone = state.threads.filter((t) => t.id === threadId).map(rowKey);
-    state.threads = state.threads.filter((t) => t.id !== threadId);
+    dropRows((t) => t.id === threadId);
+    // Opened from a notification, it may not have had a row to pass on from.
     if (state.selectedThreadId === threadId) {
       state.selectedThreadId = null;
       state.selectedMessageId = null;
@@ -700,18 +723,7 @@ export const mail = {
    *  the rows that were ticked rather than on whole threads. */
   removeRowsFromList(keys: number[]) {
     const dropped = new Set(keys);
-    const wasHighlighted = state.threads.some(
-      (t) =>
-        dropped.has(rowKey(t)) &&
-        (state.groupThreads
-          ? t.id === state.selectedThreadId
-          : t.messageId === state.selectedMessageId),
-    );
-    state.threads = state.threads.filter((t) => !dropped.has(rowKey(t)));
-    if (wasHighlighted) {
-      state.selectedThreadId = null;
-      state.selectedMessageId = null;
-    }
+    dropRows((t) => dropped.has(rowKey(t)));
     state.selectedKeys = state.selectedKeys.filter((k) => !dropped.has(k));
     if (state.anchorKey !== null && dropped.has(state.anchorKey)) state.anchorKey = null;
   },

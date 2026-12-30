@@ -208,7 +208,9 @@
           ? "Yahoo"
           : preset?.provider === "icloud"
             ? "iCloud"
-            : "",
+            : preset?.provider === "netease"
+              ? "NetEase"
+              : "",
   );
 </script>
 
@@ -386,7 +388,7 @@
     {:else}
       {@render passwordFields(true)}
     {/if}
-  {:else if provider === "yahoo" || provider === "icloud"}
+  {:else if provider === "yahoo" || provider === "icloud" || provider === "netease"}
     {#if APP_PW_LINKS[provider]}
       <button type="button" class="linkish" onclick={openAppPasswords}>
         {t("onb.open_app_passwords")} ↗
